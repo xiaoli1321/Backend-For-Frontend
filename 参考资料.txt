@@ -1,0 +1,315 @@
+一套可运行的完整中间服务（FastAPI 版），覆盖你列的 4 个飞书能力 + 已完成的 Zendesk 能力，实现：
+复制
+飞书群消息 → 中间服务 → Zendesk
+Zendesk 回复 → Webhook → 中间服务 → 飞书群
+并包含：
+• 飞书事件订阅接收
+• 消息解析（chat_id / message_id / sender / text）
+• 飞书发送消息
+• Zendesk 创建 & 追加
+• ticket 映射（SQLite）
+• 消息过滤规则（基础版）
+￼
+🚀 一、项目结构
+复制
+project/
+├── app.py
+├── feishu.py
+├── zendesk.py
+├── db.py
+├── config.py
+├── requirements.txt
+￼
+📦 二、依赖
+复制
+fastapi
+uvicorn
+requests
+python-dotenv
+sqlite3
+￼
+⚙️ 三、配置（config.py）
+Python
+复制
+￼
+运行
+￼
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# 飞书
+FEISHU_APP_ID = os.getenv("FEISHU_APP_ID")
+FEISHU_APP_SECRET = os.getenv("FEISHU_APP_SECRET")
+
+# Zendesk
+ZENDESK_SUBDOMAIN = os.getenv("ZENDESK_SUBDOMAIN")
+ZENDESK_EMAIL = os.getenv("ZENDESK_EMAIL")
+ZENDESK_API_TOKEN = os.getenv("ZENDESK_API_TOKEN")
+￼
+🗄 四、数据库（db.py）
+Python
+复制
+￼
+运行
+￼
+import sqlite3
+
+conn = sqlite3.connect("data.db", check_same_thread=False)
+cursor = conn.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS ticket_map (
+    ticket_id TEXT,
+    chat_id TEXT,
+    user_id TEXT
+)
+""")
+
+def save_mapping(ticket_id, chat_id, user_id):
+    cursor.execute(
+        "INSERT INTO ticket_map VALUES (?, ?, ?)",
+        (ticket_id, chat_id, user_id)
+    )
+    conn.commit()
+
+def get_ticket(chat_id, user_id):
+    cursor.execute(
+        "SELECT ticket_id FROM ticket_map WHERE chat_id=? AND user_id=?",
+        (chat_id, user_id)
+    )
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+def get_mapping_by_ticket(ticket_id):
+    cursor.execute(
+        "SELECT chat_id FROM ticket_map WHERE ticket_id=?",
+        (ticket_id,)
+    )
+    row = cursor.fetchone()
+    return row[0] if row else None
+￼
+🧩 五、Zendesk 封装（zendesk.py）
+Python
+复制
+￼
+运行
+￼
+import requests
+import base64
+from config import *
+
+BASE_URL = f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/api/v2"
+
+def headers():
+    auth_str = f"{ZENDESK_EMAIL}/token:{ZENDESK_API_TOKEN}"
+    auth = base64.b64encode(auth_str.encode()).decode()
+    return {
+        "Authorization": f"Basic {auth}",
+        "Content-Type": "application/json"
+    }
+
+def create_ticket(text):
+    url = f"{BASE_URL}/tickets.json"
+
+    data = {
+        "ticket": {
+            "subject": "Feishu 工单",
+            "comment": {"body": text},
+            "tags": ["feishu"]
+        }
+    }
+
+    r = requests.post(url, json=data, headers=headers())
+    return r.json()["ticket"]["id"]
+
+def add_comment(ticket_id, text):
+    url = f"{BASE_URL}/tickets/{ticket_id}.json"
+
+    data = {
+        "ticket": {
+            "comment": {"body": text}
+        }
+    }
+
+    requests.put(url, json=data, headers=headers())
+￼
+🤖 六、飞书能力（feishu.py）
+获取 tenant_access_token
+Python
+复制
+￼
+运行
+￼
+import requests
+from config import *
+
+def get_token():
+    url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+
+    resp = requests.post(url, json={
+        "app_id": FEISHU_APP_ID,
+        "app_secret": FEISHU_APP_SECRET
+    }).json()
+
+    return resp["tenant_access_token"]
+￼
+发送消息
+Python
+复制
+￼
+运行
+￼
+def send_message(chat_id, text):
+    token = get_token()
+
+    url = "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id"
+
+    headers = {
+        "Authorization": f"Bearer {token}"
+    }
+
+    data = {
+        "receive_id": chat_id,
+        "msg_type": "text",
+        "content": '{"text": "' + text + '"}'
+    }
+
+    requests.post(url, headers=headers, json=data)
+￼
+🌐 七、主服务（app.py）
+Python
+复制
+￼
+运行
+￼
+from fastapi import FastAPI, Request
+from feishu import send_message
+from zendesk import create_ticket, add_comment
+from db import *
+
+app = FastAPI()
+
+# ==============================
+# 飞书事件接收
+# ==============================
+@app.post("/feishu/event")
+async def feishu_event(req: Request):
+    data = await req.json()
+
+    # 🔐 URL 验证
+    if "challenge" in data:
+        return {"challenge": data["challenge"]}
+
+    event = data.get("event", {})
+    message = event.get("message", {})
+    sender = event.get("sender", {})
+
+    chat_id = message.get("chat_id")
+    message_id = message.get("message_id")
+    user_id = sender.get("sender_id", {}).get("open_id")
+
+    msg_type = message.get("message_type")
+    content = message.get("content")
+
+    # ==============================
+    # ✅ 消息过滤规则
+    # ==============================
+    if msg_type != "text":
+        return {"msg": "ignore non-text"}
+
+    import json
+    text = json.loads(content).get("text")
+
+    if not text.strip():
+        return {"msg": "empty"}
+
+    print("📩 飞书消息:", chat_id, user_id, text)
+
+    # ==============================
+    # Zendesk 逻辑
+    # ==============================
+    ticket_id = get_ticket(chat_id, user_id)
+
+    if ticket_id:
+        add_comment(ticket_id, text)
+    else:
+        ticket_id = create_ticket(text)
+        save_mapping(ticket_id, chat_id, user_id)
+
+    return {"status": "ok"}
+
+
+# ==============================
+# Zendesk Webhook 接收
+# ==============================
+@app.post("/zendesk/webhook")
+async def zendesk_webhook(req: Request):
+    data = await req.json()
+
+    ticket_id = str(data.get("ticket_id"))
+    comment = data.get("comment")
+    agent = data.get("agent")
+
+    chat_id = get_mapping_by_ticket(ticket_id)
+
+    if not chat_id:
+        return {"status": "no mapping"}
+
+    msg = f"客服 {agent} 回复：\n{comment}"
+
+    send_message(chat_id, msg)
+
+    return {"status": "ok"}
+￼
+🔧 八、飞书配置要点（关键）
+在飞书开放平台：
+1️⃣ 开启事件订阅
+订阅：
+复制
+im.message.receive_v1
+￼
+2️⃣ 权限
+必须加：
+• im:message
+• im:message.receive
+￼
+3️⃣ 回调地址
+复制
+https://你的ngrok地址/feishu/event
+￼
+🧪 九、测试流程（完整）
+✅ 测试 1：飞书 → Zendesk
+1. 群里发消息
+2. 本地打印
+3. Zendesk 创建 Ticket
+￼
+✅ 测试 2：连续发消息
+👉 不新建 Ticket
+👉 只追加 comment
+￼
+✅ 测试 3：Zendesk 回复
+👉 客服 public reply
+👉 飞书收到消息
+￼
+🧱 十、消息过滤规则（建议版）
+Python
+复制
+￼
+运行
+￼
+if msg_type == "text":
+    ✅ 进入 Zendesk
+
+elif msg_type in ["image", "file"]:
+    ⚠️ 可扩展（转链接）
+
+elif msg_type == "post":
+    ⚠️ 富文本（需解析）
+
+elif msg_type == "sticker":
+    ❌ 忽略
+
+elif sender 是 bot:
+    ❌ 忽略（避免循环）
