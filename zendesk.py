@@ -14,14 +14,18 @@ def headers():
         "Content-Type": "application/json"
     }
 
-def create_ticket(text):
+def create_ticket(text, uploads=None):
     """在 Zendesk 中创建新工单"""
     url = f"{BASE_URL}/tickets.json"
+
+    comment = {"body": text}
+    if uploads:
+        comment["uploads"] = uploads
 
     data = {
         "ticket": {
             "subject": "来自飞书的工单",
-            "comment": {"body": text},
+            "comment": comment,
             "requester": {
                 "name": "user",
                 "email": "feishu_user@example.com"
@@ -54,13 +58,17 @@ def create_ticket(text):
         print(f"请求失败: {e}")
         return None
 
-def add_comment(ticket_id, text):
+def add_comment(ticket_id, text, uploads=None):
     """为已存在的 Zendesk 工单添加回复"""
     url = f"{BASE_URL}/tickets/{ticket_id}.json"
 
+    comment = {"body": text}
+    if uploads:
+        comment["uploads"] = uploads
+
     data = {
         "ticket": {
-            "comment": {"body": text}
+            "comment": comment
         }
     }
 
@@ -77,3 +85,50 @@ def add_comment(ticket_id, text):
 
     except requests.exceptions.RequestException as e:
         print(f"请求失败: {e}")
+
+def get_latest_comment_attachments(ticket_id):
+    """获取工单最新评论的附件"""
+    url = f"{BASE_URL}/tickets/{ticket_id}/comments.json"
+    
+    try:
+        r = requests.get(url, headers=headers())
+        if r.status_code != 200:
+            print(f"❌ 获取最新评论失败: {r.status_code}")
+            return []
+            
+        data = r.json()
+        comments = data.get("comments", [])
+        if not comments:
+            return []
+            
+        # Webhook 通常由最新的评论触发，因此我们找最后一条评论
+        latest_comment = comments[-1]
+        attachments = latest_comment.get("attachments", [])
+        return attachments
+    except Exception as e:
+        print(f"❌ 获取工单附件时发生异常: {e}")
+        return []
+
+def upload_attachment(file_data, filename, content_type="application/binary"):
+    """上传附件到 Zendesk 并返回 upload_token"""
+    url = f"{BASE_URL}/uploads.json?filename={filename}"
+    
+    auth_str = f"{ZENDESK_EMAIL}/token:{ZENDESK_API_TOKEN}"
+    auth = base64.b64encode(auth_str.encode()).decode()
+    upload_headers = {
+        "Authorization": f"Basic {auth}",
+        "Content-Type": content_type
+    }
+    
+    try:
+        r = requests.post(url, data=file_data, headers=upload_headers)
+        if r.status_code == 201:
+            token = r.json().get("upload", {}).get("token")
+            print(f"✅ Zendesk 附件上传成功, token: {token}")
+            return token
+        else:
+            print(f"❌ Zendesk 附件上传失败: {r.status_code}, {r.text}")
+            return None
+    except Exception as e:
+        print(f"❌ Zendesk 附件上传异常: {e}")
+        return None
